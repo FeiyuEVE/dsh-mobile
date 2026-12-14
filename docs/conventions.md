@@ -12,7 +12,7 @@
 
 ## 3. 两处独立的 dsh 版本门必须同步增补
 
-`package.json` peerDependencies 显式列表 + 运行时 `src/compatibility.ts` 的 `SUPPORTED_DSH_VERSIONS`（现 26 项，末项 `0.2.2-rc.5-local.1`）；后者缺 `-local.N` 会把插件 quarantine，整棵插件树 boot 失败。
+`package.json` peerDependencies 显式列表 + 运行时 `src/compatibility.ts` 的 `SUPPORTED_DSH_VERSIONS`（现 28 项，末项 `0.3.0-rc.2-local.1`）；后者缺 `-local.N` 会把插件 quarantine，整棵插件树 boot 失败。
 
 ## 4. 依赖必须走工作区源码
 

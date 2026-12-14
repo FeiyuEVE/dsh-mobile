@@ -26,6 +26,8 @@ export const SUPPORTED_DSH_VERSIONS = Object.freeze([
   '0.2.2-rc.1-local.1',
   '0.2.2-rc.5',
   '0.2.2-rc.5-local.1',
+  '0.3.0-rc.2',
+  '0.3.0-rc.2-local.1',
 ] as const)
 
 /**
