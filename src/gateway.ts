@@ -994,7 +994,7 @@ export class MobileAccessGateway {
     /** 唯一的凭据来源：单账号 + 一个月 token（配对/设备会话已整体删除）。 */
     private readonly account: AccountController,
     private readonly extensions?: MobileAccessService,
-    private readonly upstreamAuthenticatedUrl?: string,
+    private readonly upstreamAuthenticatedUrl?: string | (() => string | undefined),
     /** 仅用于测试的注入点：把会话列表切片缓冲上限调小以验证「超限透传」。 */
     options: { readonly sessionListMaxBufferBytes?: number } = {},
   ) {
@@ -2262,7 +2262,10 @@ export class MobileAccessGateway {
       return this.upstreamCookie
     }
     if (this.upstreamCookieTask !== undefined) return this.upstreamCookieTask
-    const task = this.exchangeUpstreamCookie()
+    const url = typeof this.upstreamAuthenticatedUrl === 'function'
+      ? this.upstreamAuthenticatedUrl() : this.upstreamAuthenticatedUrl
+    if (url === undefined) return undefined
+    const task = this.exchangeUpstreamCookie(url)
     this.upstreamCookieTask = task
     try {
       return await task
@@ -2271,9 +2274,7 @@ export class MobileAccessGateway {
     }
   }
 
-  private async exchangeUpstreamCookie(): Promise<string> {
-    const authenticatedUrl = this.upstreamAuthenticatedUrl
-    if (authenticatedUrl === undefined) throw new HttpError(502, 'upstream_unavailable')
+  private async exchangeUpstreamCookie(authenticatedUrl: string): Promise<string> {
     let target: URL
     try {
       target = new URL(authenticatedUrl)

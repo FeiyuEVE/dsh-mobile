@@ -117,11 +117,29 @@ interface BrowserAuthenticatedConnection {
   authenticatedUrl?: (baseUrl: string) => string
 }
 
+// DSH 0.3 moved browser authentication out of connection. Match the
+// host's own remote-connection provider and query only this webServer.
+interface BrowserEntryContext {
+  emit(subject: Context['webServer'], event: 'webserver/entry-url', base: string,
+    entries: Array<{ readonly url: string }>): void
+}
+
 function upstreamAuthenticatedUrl(ctx: Context, upstreamOrigin: URL): string | undefined {
   const connection = (ctx as Context & { readonly connection?: BrowserAuthenticatedConnection }).connection
-  return typeof connection?.authenticatedUrl === 'function'
-    ? connection.authenticatedUrl(upstreamOrigin.origin)
-    : undefined
+  if (typeof connection?.authenticatedUrl === 'function') {
+    return connection.authenticatedUrl(upstreamOrigin.origin)
+  }
+  const entries: Array<{ readonly url: string }> = []
+  const source = ctx as Context & BrowserEntryContext
+  source.emit(ctx.webServer, 'webserver/entry-url', upstreamOrigin.origin, entries)
+  for (const entry of entries) {
+    if (!URL.canParse(entry.url)) continue
+    const target = new URL(entry.url)
+    if (target.origin !== upstreamOrigin.origin || target.pathname !== '/'
+      || target.username || target.password || target.hash) continue
+    if (target.searchParams.size === 1 && target.searchParams.get('token')) return target.href
+  }
+  return undefined
 }
 
 function installedDshVersion(): unknown {
@@ -293,7 +311,8 @@ export async function apply(ctx: Context, config: PluginConfig): Promise<void> {
   const loaded = await loadSetup(config)
   const mobileAccess: MobileAccessService = createMobileAccessService(ctx)
   const template = loopbackTemplate(loaded)
-  const upstreamLoginUrl = upstreamAuthenticatedUrl(ctx, template.upstreamOrigin)
+  // Query lazily, once the host has registered its authentication providers.
+  const upstreamLoginUrl = () => upstreamAuthenticatedUrl(ctx, template.upstreamOrigin)
   const instanceId = await stableInstanceId(loaded, template)
   const stateDirectory = dirname(template.stateFile)
   const remoteDirectory = join(stateDirectory, 'remote')
