@@ -29,6 +29,7 @@ import type { ResolvedGatewayConfig } from './config.js'
 import { SERVICE_WORKER_PATH, SERVICE_WORKER_SOURCE, injectServiceWorkerRegistration } from './sw-cache.js'
 import {
   AUTH_PREFIX,
+  CODEX_CONTROL_PREFIX,
   assertExternalTrust,
   assertLocalAdminTrust,
   cookie,
@@ -89,13 +90,20 @@ import {
 import {
   buildSessionListResponse,
   locateSessionListDocument,
+  locateTopLevelJsonStringValue,
   planSessionListRequest,
+  planSessionListFullRequest,
   readSessionListEntries,
   SESSION_LIST_MAX_BUFFER_BYTES,
+  SESSION_LIST_FULL_CACHE_MAX_ENTRIES,
   SESSION_LIST_PATH,
   SessionListCache,
+  SessionListFullCache,
+  sessionListBodyWithRpcId,
   sliceSessionListItems,
   type SessionListPageRequest,
+  type SessionListFullCacheEntry,
+  type SessionListFullRequest,
 } from './session-list-slice.js'
 import { addressAllowed, isLoopbackAddress, type ParsedCidr, RequestTrustPolicy } from './network.js'
 import { listComputerImages, readComputerImage } from './computer-images.js'
@@ -117,6 +125,11 @@ interface ActiveRequest {
   readonly timer: NodeJS.Timeout
 }
 
+interface SessionListFullFlight {
+  readonly promise: Promise<void>
+  readonly resolve: () => void
+}
+
 interface ActiveWebSocket {
   readonly sessionKey: string
   readonly deviceId: string
@@ -129,6 +142,11 @@ const MAX_CONTROL_BODY_BYTES = 16 * 1024
 const MAX_HEADER_BYTES = 16 * 1024
 const MOBILE_HISTORY_PAGE_MESSAGES = 10
 const SESSION_HISTORY_PATH = '/api/session.history'
+const CODEX_CONTROL_EVENTS_PATH = `${CODEX_CONTROL_PREFIX}/events`
+
+function isCodexControlPath(pathname: string): boolean {
+  return pathname === CODEX_CONTROL_PREFIX || pathname.startsWith(`${CODEX_CONTROL_PREFIX}/`)
+}
 
 /** 日志查询的**进程内**共享键（GET /api/mobile-logs）：网关反代到 3080 时注入
  *  请求头 `x-log-query`，3080 侧插件路由比对同一值。两半在同一进程里，所以键在
@@ -986,6 +1004,10 @@ export class MobileAccessGateway {
   private readonly removeExtensionContentListener: () => void
   /** `POST /api/session/list` 的全量回包缓存（单条、按授权身份、固定 TTL）。 */
   private readonly sessionListCache: SessionListCache
+  /** 裸全量回包的 single-flight + 短 TTL 缓存（与切片缓存分开）。 */
+  private readonly sessionListFullCache: SessionListFullCache
+  /** sessionKey -> 正在拉取的全量请求；等待者复用缓存，不各自打上游。 */
+  private readonly sessionListFullInflight = new Map<string, SessionListFullFlight>()
   /** 切片路径读取全量回包的缓冲上限（测试可注入更小的值）。 */
   private readonly sessionListMaxBufferBytes: number
 
@@ -1002,6 +1024,11 @@ export class MobileAccessGateway {
     this.tlsEnabled = config.publicTls
     this.sessionListMaxBufferBytes = Math.max(1, options.sessionListMaxBufferBytes ?? SESSION_LIST_MAX_BUFFER_BYTES)
     this.sessionListCache = new SessionListCache(config.sessionListCacheMs, this.sessionListMaxBufferBytes)
+    this.sessionListFullCache = new SessionListFullCache(
+      config.sessionListFullCacheMs,
+      SESSION_LIST_FULL_CACHE_MAX_ENTRIES,
+      this.sessionListMaxBufferBytes,
+    )
     this.removeTokenListener = this.account.onTokenEnded(authorization => {
       this.abortSessionResources(authorization.sessionKey)
     })
@@ -2019,6 +2046,10 @@ export class MobileAccessGateway {
       throw error
     }
     if (isMutation) this.requireCsrf(request, authorization)
+    if (isCodexControlPath(target.decodedPathname)) {
+      await this.proxyCodexControlHttp(request, response, authorization, target)
+      return
+    }
     const extension = requestedExtension
     if (extension !== undefined) {
       await this.handleExtensionRequest(extension, target, request, response, authorization)
@@ -2586,6 +2617,8 @@ export class MobileAccessGateway {
     const holder: { request?: ClientRequest } = {}
     const operation = this.allocateRequest(authorization, response, holder)
     let bodyDone: Promise<void> | undefined
+    let sessionListFullFlight: SessionListFullFlight | undefined
+    let sessionListFullLeader: SessionListFullRequest | undefined
     try {
       // 会话列表切片（工单 #229）：只有 `payload.args._request.limit` 显式存在
       // 才进入分页分支；其余情况（包括完全不带 `_request` 的 build 181 请求）
@@ -2616,6 +2649,37 @@ export class MobileAccessGateway {
           return
         }
       }
+      // 裸全量会话列表（不带 limit）的 single-flight + 短 TTL 原始字节缓存。
+      // 只对「args 只有空 _request、带 rpcId」的请求启用；0 = 完全回旧透传。
+      const sessionListFull = sessionListPage === undefined
+        && sessionListBody !== undefined
+        && this.config.sessionListFullCacheMs > 0
+        ? planSessionListFullRequest(sessionListBody)
+        : undefined
+      if (sessionListFull !== undefined) {
+        const cached = this.sessionListFullCache.get(authorization.sessionKey, Date.now())
+        if (cached !== undefined) {
+          await this.sendSessionListFullFromCache(request, response, cached, sessionListFull)
+          return
+        }
+        const existing = this.sessionListFullInflight.get(authorization.sessionKey)
+        if (existing !== undefined) {
+          // 等待同身份的 leader；leader 失败/超限时回退到自己的上游请求。
+          const joined = await this.waitForSessionListFullFlight(operation.signal, existing.promise)
+          if (!joined) return
+          const afterJoin = this.sessionListFullCache.get(authorization.sessionKey, Date.now())
+          if (afterJoin !== undefined) {
+            await this.sendSessionListFullFromCache(request, response, afterJoin, sessionListFull)
+            return
+          }
+        } else if (this.sessionListFullInflight.size < SESSION_LIST_FULL_CACHE_MAX_ENTRIES) {
+          let resolveFlight!: () => void
+          const promise = new Promise<void>((resolve) => { resolveFlight = resolve })
+          sessionListFullFlight = { promise, resolve: resolveFlight }
+          this.sessionListFullInflight.set(authorization.sessionKey, sessionListFullFlight)
+          sessionListFullLeader = sessionListFull
+        }
+      }
       const historyBody = request.method === 'POST' && request.url?.split('?', 1)[0] === SESSION_HISTORY_PATH
         ? mobileHistoryRequestBody(request, await readBoundedBody(request, this.config.maxBodyBytes))
         : undefined
@@ -2626,8 +2690,10 @@ export class MobileAccessGateway {
       if (extraUpstreamHeaders !== undefined) Object.assign(upstreamHeaders, extraUpstreamHeaders)
       const upstreamCookie = await this.upstreamCookieHeader()
       if (upstreamCookie !== undefined) upstreamHeaders.cookie = upstreamCookie
-      // 切片路径要自己解析回包：强制上游回 identity，免得先解 gzip 再切。
-      if (sessionListPage !== undefined) upstreamHeaders['accept-encoding'] = 'identity'
+      // 切片/全量缓存路径要自己解析回包：强制上游回 identity，免得先解 gzip 再切。
+      if (sessionListPage !== undefined || sessionListFullLeader !== undefined) {
+        upstreamHeaders['accept-encoding'] = 'identity'
+      }
       if (requestBody !== undefined) upstreamHeaders['content-length'] = String(requestBody.byteLength)
       const upstreamResponse = new Promise<IncomingMessage>((resolve, reject) => {
         const upstreamRequest = requestHttp({
@@ -2656,6 +2722,10 @@ export class MobileAccessGateway {
       const proxied = await upstreamResponse
       if (sessionListPage !== undefined && (proxied.statusCode ?? 502) === 200) {
         await this.proxySessionListPage(request, response, proxied, sessionListPage, authorization)
+        return
+      }
+      if (sessionListFullLeader !== undefined && (proxied.statusCode ?? 502) === 200) {
+        await this.proxySessionListFull(request, response, proxied, sessionListFullLeader, authorization)
         return
       }
       // SSE 长连接不受上游空闲超时约束（WebSocket 分支在握手后同样
@@ -2695,8 +2765,207 @@ export class MobileAccessGateway {
       if (response.headersSent) response.destroy()
       else throw new HttpError(502, 'upstream_unavailable')
     } finally {
+      if (sessionListFullFlight !== undefined) {
+        if (this.sessionListFullInflight.get(authorization.sessionKey) === sessionListFullFlight) {
+          this.sessionListFullInflight.delete(authorization.sessionKey)
+        }
+        sessionListFullFlight.resolve()
+      }
       operation.release()
     }
+  }
+
+  /** Proxy the mobile command center to the resident official Codex app-server plane.
+   * The control plane is loopback-only. Mobile authentication and CSRF are completed
+   * by this gateway before a request can reach it. The path is rewritten so the
+   * internal service never needs to know the public gateway prefix. */
+  private async proxyCodexControlHttp(
+    request: IncomingMessage,
+    response: ServerResponse,
+    authorization: SessionAuthorization,
+    target: RequestTarget,
+  ): Promise<void> {
+    if (request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'POST') {
+      throw new HttpError(405, 'method_not_allowed')
+    }
+    const suffix = target.raw.slice(CODEX_CONTROL_PREFIX.length)
+    const upstreamPath = suffix === '' ? '/health' : suffix.startsWith('/') ? suffix : `/${suffix}`
+    const holder: { request?: ClientRequest } = {}
+    const operation = this.allocateRequest(authorization, response, holder)
+    try {
+      const headers = sanitizeRequestHeaders(request, this.config.codexControlOrigin)
+      delete headers.cookie
+      const upstreamResponse = await new Promise<IncomingMessage>((resolve, reject) => {
+        const upstreamRequest = requestHttp({
+          protocol: 'http:',
+          hostname: stripIpv6Brackets(this.config.codexControlOrigin.hostname),
+          port: Number(this.config.codexControlOrigin.port),
+          method: request.method,
+          path: upstreamPath,
+          headers,
+          agent: false,
+        })
+        holder.request = upstreamRequest
+        upstreamRequest.setTimeout(this.config.upstreamTimeoutMs, () => {
+          upstreamRequest.destroy(new Error('codex control plane timeout'))
+        })
+        upstreamRequest.once('response', resolve)
+        upstreamRequest.once('error', reject)
+        if (request.method === 'GET' || request.method === 'HEAD') {
+          upstreamRequest.end()
+        } else {
+          void pipeline(request, new ByteLimitTransform(this.config.maxBodyBytes), upstreamRequest).catch(reject)
+        }
+      })
+      setSecurityHeaders(response, this.tlsEnabled)
+      const responseHeaders = sanitizeResponseHeaders(upstreamResponse.headers, this.config.codexControlOrigin)
+      response.writeHead(upstreamResponse.statusCode ?? 502, responseHeaders)
+      await pipeline(upstreamResponse, response)
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      throw new HttpError(502, 'codex_control_unavailable')
+    } finally {
+      operation.release()
+    }
+  }
+
+  /** 等一个同身份的裸全量 leader；请求被取消时返回 false，调用方直接退出。 */
+  private async waitForSessionListFullFlight(signal: AbortSignal, flight: Promise<void>): Promise<boolean> {
+    if (signal.aborted) return false
+    return await new Promise<boolean>((resolve) => {
+      let settled = false
+      const finish = (value: boolean): void => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      }
+      const onAbort = (): void => { finish(false) }
+      signal.addEventListener('abort', onAbort, { once: true })
+      flight.then(() => { finish(true) }, () => { finish(true) })
+    })
+  }
+
+  /** 用缓存的裸全量回包（只按当前 rpcId 拼接字节）写出响应。 */
+  private async sendSessionListFullFromCache(
+    request: IncomingMessage,
+    response: ServerResponse,
+    entry: SessionListFullCacheEntry,
+    full: SessionListFullRequest,
+  ): Promise<void> {
+    const body = sessionListBodyWithRpcId(entry, full.rpcId)
+    await this.sendSessionListJson(request, response, {}, body)
+  }
+
+  /**
+   * 裸全量列表的上游回包处理。
+   *
+   * 正常 JSON（且顶层 rpcId 与当前请求一致）→ 写缓存后原字节回给当前请求；
+   * 超限/压缩体/非 JSON/异常形状 → 完整透传并记 `session-list-full` 日志，
+   * 绝不缓存坏 body、绝不截断。
+   */
+  private async proxySessionListFull(
+    request: IncomingMessage,
+    response: ServerResponse,
+    proxied: IncomingMessage,
+    fullRequest: SessionListFullRequest,
+    authorization: SessionAuthorization,
+  ): Promise<void> {
+    const headers = sanitizeResponseHeaders(proxied.headers, this.config.upstreamOrigin)
+    const encoding = String(proxied.headers['content-encoding'] ?? '').trim().toLowerCase()
+    if (encoding !== '' && encoding !== 'identity') {
+      console.warn(`[dsh-mobile] session-list-full passthrough reason=upstream_encoded encoding=${encoding}`)
+      setSecurityHeaders(response, this.tlsEnabled)
+      response.writeHead(proxied.statusCode ?? 200, headers)
+      await pipeline(proxied, response)
+      return
+    }
+    const contentType = String(proxied.headers['content-type'] ?? '').toLowerCase()
+    if (contentType !== '' && !contentType.includes('json')) {
+      console.warn(`[dsh-mobile] session-list-full passthrough reason=upstream_content_type content_type=${contentType}`)
+      setSecurityHeaders(response, this.tlsEnabled)
+      response.writeHead(proxied.statusCode ?? 200, headers)
+      await pipeline(proxied, response)
+      return
+    }
+
+    const chunks: Buffer[] = []
+    let bytes = 0
+    let oversize = false
+    for await (const chunk of proxied) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      if (!oversize) {
+        chunks.push(buffer)
+        bytes += buffer.byteLength
+        if (bytes > this.sessionListMaxBufferBytes) {
+          oversize = true
+          console.warn(
+            `[dsh-mobile] session-list-full passthrough reason=oversize bytes=${String(bytes)} `
+            + `max=${String(this.sessionListMaxBufferBytes)}`,
+          )
+          setSecurityHeaders(response, this.tlsEnabled)
+          response.writeHead(proxied.statusCode ?? 200, headers)
+          if (!response.write(Buffer.concat(chunks))) {
+            await new Promise<void>(resolve => { response.once('drain', () => { resolve() }) })
+          }
+          chunks.length = 0
+        }
+        continue
+      }
+      if (!response.write(buffer)) {
+        await new Promise<void>(resolve => { response.once('drain', () => { resolve() }) })
+      }
+    }
+    if (oversize) {
+      response.end()
+      return
+    }
+
+    const full = Buffer.concat(chunks)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(full.toString('utf8')) as unknown
+    } catch {
+      console.warn(`[dsh-mobile] session-list-full passthrough reason=invalid_json bytes=${String(full.byteLength)}`)
+      this.sendSessionListRaw(response, headers, full)
+      return
+    }
+    const document = locateSessionListDocument(parsed)
+    if (document === undefined) {
+      console.warn(`[dsh-mobile] session-list-full passthrough reason=unexpected_payload bytes=${String(full.byteLength)}`)
+      this.sendSessionListRaw(response, headers, full)
+      return
+    }
+    if (typeof document.root.rpcId !== 'string' || document.root.rpcId !== fullRequest.rpcId) {
+      console.warn('[dsh-mobile] session-list-full passthrough reason=rpc_id_mismatch')
+      this.sendSessionListRaw(response, headers, full)
+      return
+    }
+    if (readSessionListEntries(document.items) === undefined) {
+      console.warn(
+        `[dsh-mobile] session-list-full passthrough reason=malformed_items items=${String(document.items.length)}`,
+      )
+      this.sendSessionListRaw(response, headers, full)
+      return
+    }
+    const range = locateTopLevelJsonStringValue(full, 'rpcId')
+    if (range === undefined) {
+      console.warn('[dsh-mobile] session-list-full passthrough reason=rpc_id_range_missing')
+      this.sendSessionListRaw(response, headers, full)
+      return
+    }
+    // token 可能在本请求拉取期间被撤销：不再往缓存里写已失效身份的数据。
+    if (this.account.owns(authorization.sessionKey)) {
+      this.sessionListFullCache.set(
+        authorization.sessionKey,
+        full,
+        document.root.rpcId,
+        range.start,
+        range.end,
+        Date.now(),
+      )
+    }
+    await this.sendSessionListJson(request, response, headers, full)
   }
 
   /**
@@ -2841,6 +3110,7 @@ export class MobileAccessGateway {
   }
 
   private abortSessionResources(sessionKey: string): void {
+    this.sessionListFullCache.delete(sessionKey)
     for (const request of this.activeRequests.values()) {
       if (request.sessionKey === sessionKey) request.abort()
     }
@@ -2986,16 +3256,89 @@ export class MobileAccessGateway {
     })
   }
 
+  private async handleCodexControlUpgrade(
+    request: IncomingMessage,
+    client: Socket,
+    head: Buffer,
+    authorization: SessionAuthorization,
+    target: RequestTarget,
+  ): Promise<void> {
+    const upstream = connect({
+      host: stripIpv6Brackets(this.config.codexControlOrigin.hostname),
+      port: Number(this.config.codexControlOrigin.port),
+    })
+    client.pause()
+    const id = this.nextOperationId++
+    const closeBoth = (): void => {
+      client.destroy()
+      upstream.destroy()
+    }
+    client.on('error', closeBoth)
+    upstream.on('error', closeBoth)
+    const timer = setTimeout(closeBoth, Math.max(1, authorization.expiresAt - Date.now()))
+    timer.unref()
+    const record: ActiveWebSocket = Object.freeze({ ...authorization, client, upstream, timer })
+    this.activeWebSockets.set(id, record)
+    const cleanup = (): void => {
+      const active = this.activeWebSockets.get(id)
+      if (active !== undefined) clearTimeout(active.timer)
+      this.activeWebSockets.delete(id)
+    }
+    client.once('close', () => { upstream.destroy(); cleanup() })
+    upstream.once('close', () => { client.destroy(); cleanup() })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const connected = (): void => {
+          upstream.off('error', failed)
+          resolve()
+        }
+        const failed = (error: Error): void => {
+          upstream.off('connect', connected)
+          reject(error)
+        }
+        upstream.once('connect', connected)
+        upstream.once('error', failed)
+      })
+      const requestLines = [
+        `GET ${target.raw.slice(CODEX_CONTROL_PREFIX.length) || '/events'} HTTP/1.1`,
+        `Host: ${this.config.codexControlOrigin.host}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Origin: ${this.config.codexControlOrigin.origin}`,
+        `Sec-WebSocket-Key: ${headerValue(request.headers, 'sec-websocket-key')}`,
+        'Sec-WebSocket-Version: 13',
+      ]
+      const protocol = headerValue(request.headers, 'sec-websocket-protocol')
+      const extensions = headerValue(request.headers, 'sec-websocket-extensions')
+      if (protocol !== undefined) requestLines.push(`Sec-WebSocket-Protocol: ${protocol}`)
+      if (extensions !== undefined) requestLines.push(`Sec-WebSocket-Extensions: ${extensions}`)
+      requestLines.push('', '')
+      upstream.write(requestLines.join('\r\n'))
+      if (head.length > 0) upstream.write(head)
+      const key = headerValue(request.headers, 'sec-websocket-key')!
+      const handshake = await this.readUpgradeResponse(upstream, websocketAccept(key))
+      client.write(handshake.header)
+      if (handshake.remainder.length > 0) client.write(handshake.remainder)
+      upstream.pipe(client)
+      client.pipe(upstream)
+      client.resume()
+    } catch {
+      closeBoth()
+      throw new HttpError(502, 'codex_control_unavailable')
+    }
+  }
+
   private async handleUpgrade(request: IncomingMessage, client: Socket, head: Buffer): Promise<void> {
     const target = parseRequestTarget(request.url)
     const policy = this.requirePolicy()
+    const codexControl = target.decodedPathname === CODEX_CONTROL_EVENTS_PATH
     // Android WebView WebSockets do not consistently carry Fetch Metadata.
     // Exact Origin, direct CIDR, exact Host, and the short Session Cookie
     // remain mandatory; when Sec-Fetch-Site is present, assertExternalTrust
     // still requires it to be same-origin.
     assertExternalTrust(request, policy, false)
     if (!policy.acceptsOrigin(request.headers.origin)) throw new HttpError(403, 'forbidden')
-    if (target.search !== '' || !WS_PATHS.has(target.decodedPathname)) throw new HttpError(404, 'not_found')
+    if ((!codexControl && target.search !== '') || (!codexControl && !WS_PATHS.has(target.decodedPathname))) throw new HttpError(404, 'not_found')
     if (request.method !== 'GET' || headerValue(request.headers, 'upgrade')?.toLowerCase() !== 'websocket'
       || !hasToken(headerValue(request.headers, 'connection'), 'upgrade')) {
       throw new HttpError(400, 'bad_request')
@@ -3013,6 +3356,10 @@ export class MobileAccessGateway {
     if (decodedKey.length !== 16 || decodedKey.toString('base64') !== key) throw new HttpError(400, 'bad_request')
     const authorization = this.authorize(request)
     if (this.activeWebSockets.size >= this.config.maxWebSockets) throw new HttpError(429, 'busy')
+    if (codexControl) {
+      await this.handleCodexControlUpgrade(request, client, head, authorization, target)
+      return
+    }
     const upstreamCookie = await this.upstreamCookieHeader()
 
     const upstream = connect({
@@ -3160,6 +3507,7 @@ export class MobileAccessGateway {
     this.upstreamAuthRequest?.destroy()
     this.upstreamAuthRequest = undefined
     this.removeTokenListener()
+    this.sessionListFullCache.clear()
     const accountClose = this.account.close()
     for (const request of this.activeRequests.values()) request.abort()
     for (const websocket of this.activeWebSockets.values()) {

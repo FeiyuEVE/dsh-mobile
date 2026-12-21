@@ -106,6 +106,8 @@ export interface PluginConfig {
    * HTTP、回环地址、必须带显式端口、无路径 / 凭据。
    */
   msgHubOrigin?: string
+  /** Official Codex app-server control plane on the host loopback. */
+  codexControlOrigin?: string
   /**
    * msg-hub 服务令牌的**文件路径**（只写路径，不写令牌本身）。
    *
@@ -161,6 +163,15 @@ export interface PluginConfig {
    * 新鲜度，不改变切片语义。
    */
   sessionListCacheMs?: number
+  /**
+   * 裸全量会话列表（不带 `limit`）的 single-flight + 原始字节缓存 TTL
+   * （毫秒，默认 5000，0 = 完全回到旧透传行为）。
+   *
+   * 只对 `POST /api/session/list` 且 `_request` 缺失/为空、无其它 args 的
+   * 请求生效；不影响上面的 opt-in 切片缓存。缓存按授权身份隔离，命中只
+   * 替换顶层 `rpcId`，不重新解析整包 JSON。
+   */
+  sessionListFullCacheMs?: number
 }
 
 /** Resolved, validated security and resource limits. */
@@ -196,6 +207,8 @@ export interface ResolvedGatewayConfig {
   readonly taskPlatformServiceTokenFile?: string
   /** msg-hub 定时消息代理的回环源（见 raw 配置的 `msgHubOrigin`）。 */
   readonly msgHubOrigin: URL
+  /** Official Codex app-server control plane on the host loopback. */
+  readonly codexControlOrigin: URL
   /** msg-hub 服务令牌文件（见 raw 配置的 `msgHubServiceTokenFile`）；省略 = 不注入。 */
   readonly msgHubServiceTokenFile?: string
   /** Whether the mobile page registers the Service Worker static cache. */
@@ -224,6 +237,8 @@ export interface ResolvedGatewayConfig {
   readonly sessionListPageSize: number
   /** 全量会话列表短期缓存 TTL；0 = 关闭。 */
   readonly sessionListCacheMs: number
+  /** 裸全量会话列表 single-flight + 缓存 TTL；0 = 完全回旧行为。 */
+  readonly sessionListFullCacheMs: number
 }
 
 /** Loader-facing defaults; {@link parseGatewayConfig} enforces cross-field security rules. */
@@ -247,6 +262,7 @@ export const Config: z<PluginConfig> = z.object({
   taskPlatformServiceTokenFile: z.string(),
   msgHubOrigin: z.string(),
   msgHubServiceTokenFile: z.string(),
+  codexControlOrigin: z.string(),
   staticCacheWorker: z.boolean(),
   instanceId: z.string().hidden(),
   pairingCaFile: z.string().hidden(),
@@ -272,6 +288,7 @@ export const Config: z<PluginConfig> = z.object({
   maxRateLimitKeys: z.natural(),
   sessionListPageSize: z.natural(),
   sessionListCacheMs: z.natural(),
+  sessionListFullCacheMs: z.natural(),
 })
 
 function integer(value: unknown, name: string, fallback: number, minimum: number, maximum: number): number {
@@ -472,6 +489,7 @@ export function parseGatewayConfig(raw: unknown): ResolvedGatewayConfig {
     ...(value.msgHubServiceTokenFile === undefined || value.msgHubServiceTokenFile.trim() === ''
       ? {}
       : { msgHubServiceTokenFile: absoluteFile(value.msgHubServiceTokenFile, 'msgHubServiceTokenFile') }),
+    codexControlOrigin: parseUpstream(value.codexControlOrigin ?? 'http://127.0.0.1:21320'),
     staticCacheWorker: value.staticCacheWorker === true,
     instanceId: value.instanceId === undefined
       ? createHash('sha256').update(stateFile).digest('hex')
@@ -497,5 +515,6 @@ export function parseGatewayConfig(raw: unknown): ResolvedGatewayConfig {
     maxRateLimitKeys: integer(value.maxRateLimitKeys, 'maxRateLimitKeys', 256, 1, 4096),
     sessionListPageSize: integer(value.sessionListPageSize, 'sessionListPageSize', 20, 1, 100),
     sessionListCacheMs: integer(value.sessionListCacheMs, 'sessionListCacheMs', 30_000, 0, 3_600_000),
+    sessionListFullCacheMs: integer(value.sessionListFullCacheMs, 'sessionListFullCacheMs', 5_000, 0, 60_000),
   })
 }
